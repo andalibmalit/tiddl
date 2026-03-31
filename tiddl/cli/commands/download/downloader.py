@@ -1,4 +1,6 @@
 import asyncio
+import os
+import random
 import shutil
 from logging import getLogger
 from pathlib import Path
@@ -6,6 +8,7 @@ from tempfile import NamedTemporaryFile
 
 import aiofiles
 import aiohttp
+from rich.progress import TaskID
 
 from tiddl.cli.config import VIDEOS_FILTER_LITERAL
 from tiddl.cli.utils.download import get_existing_track_filename
@@ -25,6 +28,21 @@ from .output import RichOutput
 log = getLogger(__name__)
 
 CHUNK_SIZE = 1024**2
+MAX_DOWNLOAD_RETRIES = 3
+INITIAL_RETRY_DELAY_SECS = 1.0
+SOCK_READ_TIMEOUT_SECS = 30
+
+_RETRYABLE_ERRORS = (
+    aiohttp.ClientPayloadError,
+    aiohttp.ClientConnectionError,
+    aiohttp.ServerDisconnectedError,
+    asyncio.TimeoutError,
+    ConnectionError,
+)
+
+_SESSION_TIMEOUT = aiohttp.ClientTimeout(
+    total=None, sock_read=SOCK_READ_TIMEOUT_SECS
+)
 
 track_qualities_color: dict[TrackQuality, str] = {
     "LOW": "[gray]96 kbps",
@@ -72,6 +90,60 @@ class Downloader:
         self.skip_existing = skip_existing
         self.download_path = download_path
         self.scan_path = scan_path
+
+    async def _download_segment(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        f: aiofiles.threadpool.binary.AsyncBufferedIOBase,
+        task_id: TaskID,
+    ) -> None:
+        for attempt in range(MAX_DOWNLOAD_RETRIES + 1):
+            segment_start = await f.seek(0, 1)
+            bytes_advanced = 0
+
+            try:
+                async with session.get(url) as resp:
+                    async for chunk in resp.content.iter_chunked(
+                        CHUNK_SIZE
+                    ):
+                        await f.write(chunk)
+                        self.rich_output.download_advance(
+                            task_id, size=len(chunk)
+                        )
+                        bytes_advanced += len(chunk)
+                return
+            except _RETRYABLE_ERRORS as e:
+                try:
+                    await f.seek(segment_start)
+                    await f.truncate()
+                except OSError:
+                    pass
+                if bytes_advanced > 0:
+                    self.rich_output.download_advance(
+                        task_id, size=-bytes_advanced
+                    )
+
+                if attempt < MAX_DOWNLOAD_RETRIES:
+                    delay = INITIAL_RETRY_DELAY_SECS * (2**attempt)
+                    jitter = delay * 0.25 * (
+                        2 * random.random() - 1
+                    )
+                    wait = delay + jitter
+                    log.warning(
+                        f"Download failed (attempt "
+                        f"{attempt + 1}/{MAX_DOWNLOAD_RETRIES + 1})"
+                        f": {type(e).__name__}: {e}. "
+                        f"Retrying in {wait:.1f}s..."
+                    )
+                    await asyncio.sleep(wait)
+                else:
+                    log.error(
+                        f"Download failed after "
+                        f"{MAX_DOWNLOAD_RETRIES + 1} attempts: "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    raise
 
     async def download(
         self, item: Track | Video, file_path: Path
@@ -173,19 +245,26 @@ class Downloader:
             with NamedTemporaryFile(
                 "wb", delete=False, dir=download_path.parent
             ) as tmp:
-                async with aiohttp.ClientSession(trust_env=True) as session:
-                    async with aiofiles.open(tmp.name, "wb") as f:
-                        for url in urls:
-                            async with session.get(url) as resp:
-                                async for chunk in resp.content.iter_chunked(
-                                    CHUNK_SIZE
-                                ):
-                                    await f.write(chunk)
-                                    self.rich_output.download_advance(
-                                        task_id, size=len(chunk)
-                                    )
+                tmp_path = tmp.name
 
-            shutil.move(tmp.name, download_path)
+            try:
+                async with aiohttp.ClientSession(
+                    trust_env=True, timeout=_SESSION_TIMEOUT
+                ) as session:
+                    async with aiofiles.open(tmp_path, "wb") as f:
+                        for url in urls:
+                            await self._download_segment(
+                                session, url, f, task_id
+                            )
+
+                shutil.move(tmp_path, download_path)
+                tmp_path = None
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
             try:
                 if isinstance(item, Track) and should_extract_flac:
